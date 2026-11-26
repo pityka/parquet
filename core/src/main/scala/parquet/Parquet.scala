@@ -824,6 +824,9 @@ object Parquet extends ParquetReader {
   def assembleAuto(bytes: Array[Byte]): Vector[ReadColumn] =
     Unnest.assembleAuto(bytes)
 
+  def assembleNested(bytes: Array[Byte]): AssembledTable =
+    Unnest.assembleNested(bytes)
+
   private[parquet] def bitWidth(maxLevel: Int): Int = {
     if (maxLevel <= 0) 0
     else { var b = 0; var x = maxLevel; while (x > 0) { b += 1; x >>= 1 }; b }

@@ -19,6 +19,26 @@ final case class LeafInfo(
     elementExistsLevel: Int
 )
 
+sealed trait AssembledColumn {
+  def name: String
+}
+object AssembledColumn {
+  final case class Flat(column: ReadColumn) extends AssembledColumn {
+    def name: String = column.name
+  }
+  final case class Listed(
+      name: String,
+      offsets: Array[Int],
+      present: Array[Boolean],
+      child: ReadColumn
+  ) extends AssembledColumn
+}
+
+final case class AssembledTable(
+    numRows: Int,
+    columns: Vector[AssembledColumn]
+)
+
 private[parquet] object Unnest {
 
   
@@ -81,6 +101,115 @@ private[parquet] object Unnest {
           s"Parquet file has multiple list columns (${listRoots.mkString(", ")}); automatic unnest supports a single list column."
         )
     }
+  }
+
+  def assembleNested(bytes: Array[Byte]): AssembledTable = {
+    val footer = Parquet.readFooter(bytes)
+    val allLeaves = leaves(buildTree(footer.schema))
+    val numRows = footer.rowGroupRows.sum
+    val seenListRoots = scala.collection.mutable.HashSet.empty[String]
+    val columns = allLeaves.map { leaf =>
+      if (leaf.maxRep == 0)
+        AssembledColumn.Flat(assembleFlatLeaf(bytes, footer, leaf))
+      else {
+        if (leaf.maxRep != 1)
+          throw new RuntimeException(
+            s"nested assembly supports only single-level lists (max repetition 1); '${leaf.path.mkString(".")}' is more deeply nested"
+          )
+        val root = leaf.path.head
+        if (!seenListRoots.add(root))
+          throw new RuntimeException(
+            s"nested assembly supports only a single primitive element per list column; '$root' has multiple repeated leaves (list of struct is unsupported)"
+          )
+        buildListed(bytes, footer, leaf, numRows, root)
+      }
+    }
+    AssembledTable(numRows, columns)
+  }
+
+  private def assembleFlatLeaf(
+      bytes: Array[Byte],
+      footer: Footer,
+      leaf: LeafInfo
+  ): ReadColumn = {
+    val acc = ColAcc.of(leaf.ptype)
+    footer.rowGroups.indices.foreach { rgIdx =>
+      val cm = footer
+        .rowGroups(rgIdx)
+        .find(_.path == leaf.path)
+        .getOrElse(
+          throw new RuntimeException(
+            s"column ${leaf.path.mkString(".")} not found in row group"
+          )
+        )
+      val nc = Parquet.decodeNested(bytes, startOf(cm), endOf(cm), cm.codec,
+        leaf.ptype, cm.numValues, leaf.maxRep, leaf.maxDef)
+      var i = 0; val n = nc.values.length
+      while (i < n) { acc.addFrom(nc.values, i); i += 1 }
+    }
+    acc.build(leaf.path.mkString("."), leaf.convertedType)
+  }
+
+  private def buildListed(
+      bytes: Array[Byte],
+      footer: Footer,
+      leaf: LeafInfo,
+      numRows: Int,
+      name: String
+  ): AssembledColumn.Listed = {
+    val offsets = new Array[Int](numRows + 1)
+    val present = new Array[Boolean](numRows)
+    val childAcc = ColAcc.of(leaf.ptype)
+    var rowCursor = 0
+    var off = 0
+    footer.rowGroups.indices.foreach { rgIdx =>
+      val cm = footer
+        .rowGroups(rgIdx)
+        .find(_.path == leaf.path)
+        .getOrElse(
+          throw new RuntimeException(
+            s"column ${leaf.path.mkString(".")} not found in row group"
+          )
+        )
+      val parentRows = footer.rowGroupRows(rgIdx)
+      val nc = Parquet.decodeNested(bytes, startOf(cm), endOf(cm), cm.codec,
+        leaf.ptype, cm.numValues, leaf.maxRep, leaf.maxDef)
+      val reps = nc.reps
+      val defs = nc.defs
+      val n = reps.length
+      val starts = (0 until n).filter(i => reps(i) == 0).toArray
+      if (starts.length != parentRows)
+        throw new RuntimeException(
+          s"nested assembly: expected $parentRows parent rows in row group $rgIdx for '$name', found ${starts.length}"
+        )
+      var p = 0
+      while (p < parentRows) {
+        val s = starts(p)
+        val e = if (p + 1 < starts.length) starts(p + 1) else n
+        offsets(rowCursor) = off
+        var j = s
+        var elems = 0
+        while (j < e) {
+          if (defs(j) >= leaf.elementExistsLevel) {
+            childAcc.addFrom(nc.values, j)
+            elems += 1
+          }
+          j += 1
+        }
+        off += elems
+        present(rowCursor) =
+          elems > 0 || defs(s) >= leaf.elementExistsLevel - 1
+        rowCursor += 1
+        p += 1
+      }
+    }
+    offsets(numRows) = off
+    AssembledColumn.Listed(
+      name,
+      offsets,
+      present,
+      childAcc.build(name, leaf.convertedType)
+    )
   }
 
   private def assembleFlat(
