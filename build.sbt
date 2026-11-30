@@ -40,6 +40,18 @@ ThisBuild / credentials ++= {
   )
 }.toSeq
 
+ThisBuild / credentials ++= {
+  for {
+    user <- sys.env.get("GITLAB_DEPLOY_USER")
+    token <- sys.env.get("GITLAB_DEPLOY_TOKEN")
+  } yield Credentials(
+    "GitLab Packages Registry",
+    "gitlab.com",
+    user,
+    token
+  )
+}.toSeq
+
 lazy val commonSettings = Seq(
   scalaVersion := scalaVersion3,
   Test / parallelExecution := false,
